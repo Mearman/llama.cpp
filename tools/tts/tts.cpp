@@ -25,6 +25,7 @@ using json = nlohmann::ordered_json;
 enum outetts_version {
     OUTETTS_V0_2,
     OUTETTS_V0_3,
+    OUTETTS_V1_0,   // OuteTTS 1.0 — uses <|c1_N|><|c2_N|> token pairs (DAC codec)
 };
 
 //
@@ -412,7 +413,7 @@ static std::string process_text(const std::string & text, const outetts_version 
         if (c == ' ') {
             prompt_clean += "<|text_sep|>";
     */
-    std::string separator = (tts_version == OUTETTS_V0_3) ? "<|space|>" : "<|text_sep|>";
+    std::string separator = (tts_version != OUTETTS_V0_2) ? "<|space|>" : "<|text_sep|>";
     processed_text = std::regex_replace(processed_text, std::regex(R"(\s)"), separator);
 
     return processed_text;
@@ -438,7 +439,7 @@ static void prompt_init(llama_tokens & prompt, const llama_vocab * vocab) {
 }
 
 static std::vector<llama_token> prepare_guide_tokens(const llama_vocab * vocab, const std::string & str, const outetts_version tts_version = OUTETTS_V0_2) {
-    const std::string& delimiter = (tts_version == OUTETTS_V0_3 ? "<|space|>" : "<|text_sep|>");
+    const std::string& delimiter = (tts_version != OUTETTS_V0_2 ? "<|space|>" : "<|text_sep|>");
 
     std::vector<llama_token> result;
     size_t start = 0;
@@ -482,6 +483,8 @@ static outetts_version get_tts_version(llama_model *model, json speaker = json::
             return OUTETTS_V0_2;
         } else if (version == "0.3") {
             return OUTETTS_V0_3;
+        } else if (version == "1.0") {
+            return OUTETTS_V1_0;
         } else {
             LOG_ERR("%s: Unsupported speaker version '%s'\n", __func__, version.c_str());
         }
@@ -492,6 +495,9 @@ static outetts_version get_tts_version(llama_model *model, json speaker = json::
     if (chat_template && std::string(chat_template) == "outetts-0.3") {
         return OUTETTS_V0_3;
     }
+    if (chat_template && std::string(chat_template) == "outetts-1") {
+        return OUTETTS_V1_0;
+    }
 
     // Use 0.2 as the default version
     return OUTETTS_V0_2;
@@ -500,8 +506,8 @@ static outetts_version get_tts_version(llama_model *model, json speaker = json::
 static std::string audio_text_from_speaker(json speaker, const outetts_version tts_version = OUTETTS_V0_2) {
     std::string audio_text = "<|text_start|>";
 
-    if (tts_version == OUTETTS_V0_2 || tts_version == OUTETTS_V0_3) {
-        std::string separator = (tts_version == OUTETTS_V0_3) ? "<|space|>" : "<|text_sep|>";
+    if (tts_version == OUTETTS_V0_2 || tts_version == OUTETTS_V0_3 || tts_version == OUTETTS_V1_0) {
+        std::string separator = (tts_version != OUTETTS_V0_2) ? "<|space|>" : "<|text_sep|>";
         for (const auto &word : speaker["words"]) {
             audio_text += word["word"].get<std::string>() + separator;
         }
@@ -513,9 +519,40 @@ static std::string audio_text_from_speaker(json speaker, const outetts_version t
 static std::string audio_data_from_speaker(json speaker, const outetts_version tts_version = OUTETTS_V0_2) {
     std::string audio_data = "<|audio_start|>\n";
 
-    if (tts_version == OUTETTS_V0_2 || tts_version == OUTETTS_V0_3) {
-        std::string code_start = (tts_version == OUTETTS_V0_3) ? "" : "<|code_start|>";
-        std::string code_end = (tts_version == OUTETTS_V0_3) ? "<|space|>" : "<|code_end|>";
+    if (tts_version == OUTETTS_V1_0) {
+        // OuteTTS 1.0: interleaved <|c1_N|><|c2_N|> pairs from DAC codec
+        for (const auto &word : speaker["words"]) {
+            std::string word_text = word["word"].get<std::string>();
+            double duration = word["duration"].get<double>();
+
+            std::ostringstream word_entry;
+            word_entry << word_text << "<|t_" << std::fixed << std::setprecision(2)
+                       << duration << "|>";
+
+            // Read c1 and c2 arrays (OuteTTS 1.0 format)
+            if (word.contains("c1") && word.contains("c2")) {
+                auto c1 = word["c1"].get<std::vector<int>>();
+                auto c2 = word["c2"].get<std::vector<int>>();
+                size_t n = std::min(c1.size(), c2.size());
+                for (size_t i = 0; i < n; ++i) {
+                    word_entry << "<|c1_" << c1[i] << "|>";
+                    word_entry << "<|c2_" << c2[i] << "|>";
+                }
+            } else if (word.contains("codes")) {
+                // Fallback: flat codes array (interleaved c1,c2 pairs)
+                auto codes = word["codes"].get<std::vector<int>>();
+                for (size_t i = 0; i + 1 < codes.size(); i += 2) {
+                    word_entry << "<|c1_" << codes[i] << "|>";
+                    word_entry << "<|c2_" << codes[i+1] << "|>";
+                }
+            }
+
+            word_entry << "<|space|>\n";
+            audio_data += word_entry.str();
+        }
+    } else if (tts_version == OUTETTS_V0_2 || tts_version == OUTETTS_V0_3) {
+        std::string code_start = (tts_version != OUTETTS_V0_2) ? "" : "<|code_start|>";
+        std::string code_end = (tts_version != OUTETTS_V0_2) ? "<|space|>" : "<|code_end|>";
         for (const auto &word : speaker["words"]) {
             std::string word_text = word["word"].get<std::string>();
             double duration = word["duration"].get<double>();
@@ -648,9 +685,14 @@ it<|t_0.09|><|code_start|><|848|><|1366|><|395|><|1601|><|1513|><|593|><|1302|><
 looks<|t_0.27|><|code_start|><|1281|><|1266|><|1755|><|572|><|248|><|1751|><|1257|><|695|><|1380|><|457|><|659|><|585|><|1315|><|1105|><|1776|><|736|><|24|><|736|><|654|><|1027|><|code_end|>
 lovely<|t_0.56|><|code_start|><|634|><|596|><|1766|><|1556|><|1306|><|1285|><|1481|><|1721|><|1123|><|438|><|1246|><|1251|><|795|><|659|><|1381|><|1658|><|217|><|1772|><|562|><|952|><|107|><|1129|><|1112|><|467|><|550|><|1079|><|840|><|1615|><|1469|><|1380|><|168|><|917|><|836|><|1827|><|437|><|583|><|67|><|595|><|1087|><|1646|><|1493|><|1677|><|code_end|>)";
 
-    // audio data for 0.3 version
+    // Convert audio data format based on OuteTTS version
     outetts_version tts_version = get_tts_version(model_ttc);
-    if (tts_version == OUTETTS_V0_3) {
+    if (tts_version == OUTETTS_V1_0) {
+        audio_text = std::regex_replace(audio_text, std::regex(R"(<\|text_sep\|>)"), "<|space|>");
+        // v1.0 doesn't use code_start/code_end — c1/c2 tokens are self-delimiting
+        audio_data = std::regex_replace(audio_data, std::regex(R"(<\|code_start\|>)"), "");
+        audio_data = std::regex_replace(audio_data, std::regex(R"(<\|code_end\|>)"), "<|space|>");
+    } else if (tts_version == OUTETTS_V0_3) {
         audio_text = std::regex_replace(audio_text, std::regex(R"(<\|text_sep\|>)"), "<|space|>");
         audio_data = std::regex_replace(audio_data, std::regex(R"(<\|code_start\|>)"), "");
         audio_data = std::regex_replace(audio_data, std::regex(R"(<\|code_end\|>)"), "<|space|>");
